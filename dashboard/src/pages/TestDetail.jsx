@@ -6,7 +6,8 @@ import ConfidenceMeter from '../components/ConfidenceMeter.jsx';
 import DropdownMenu from '../components/DropdownMenu.jsx';
 import TimeSeriesChart from '../components/TimeSeriesChart.jsx';
 import InfoTip from '../components/InfoTip.jsx';
-import { conversionRate, relativeUplift, formatDate, daysRunning } from '../utils/stats.js';
+import { TestDetailSkeleton } from '../components/Skeleton.jsx';
+import { conversionRate, formatDate, daysRunning } from '../utils/stats.js';
 
 const VARIANT_COLORS = ['#6B7280', '#5B4CF5', '#B8862F', '#C2554A', '#5E6AD2'];
 
@@ -18,6 +19,8 @@ const GOAL_LABELS = {
   time_on_page:   () => __('Time on page', 'spliteezy'),
   element_view:   () => __('Element view', 'spliteezy'),
   video_play:     () => __('Video playback', 'spliteezy'),
+  form_submission: () => __('Form submission', 'spliteezy'),
+  purchase:       () => __('Purchase', 'spliteezy'),
   external_event: () => __('External event', 'spliteezy'),
   engagement:     () => __('Engagement', 'spliteezy'),
 };
@@ -276,12 +279,10 @@ export default function TestDetail({ config, testId, onBack, onError, onOpenTest
     }
   }
 
-  if (loading) {
-    return (
-      <div className="eezy-wrap">
-        <div className="eezy-loading"><div className="eezy-spinner" /><span>{__('Loading…', 'spliteezy')}</span></div>
-      </div>
-    );
+  // Only the first load gets the skeleton — a refetch after an action keeps the
+  // test on screen rather than collapsing the page back to placeholders.
+  if (loading && !test) {
+    return <TestDetailSkeleton />;
   }
 
   if (error || !test) {
@@ -325,10 +326,51 @@ export default function TestDetail({ config, testId, onBack, onError, onOpenTest
   const verdict = statistics?.verdict ?? null;
   const winnerVariant = verdict?.winner_id ? variants.find((v) => v.id === verdict.winner_id) : null;
   const winnerStats = winnerVariant ? statsByVariantId[winnerVariant.id] : null;
-  const hasWinner = verdict?.type === 'significant' && !!winnerVariant && !!winnerStats;
+  // Significant is not finished — the server's conclusion is the same rule the
+  // auto-ender uses, so the page can't crown a winner it is still holding.
+  const conclusion = statistics?.conclusion ?? null;
+  const isSignificant = verdict?.type === 'significant' && !!winnerVariant && !!winnerStats;
+  // The original beating the challenger is a decided test too — same banner,
+  // but there is nothing to apply, the winning page is already live.
+  const controlWon = verdict?.type === 'control_wins' && !!winnerVariant && !!winnerStats;
+  const decided = isSignificant || controlWon;
+  const hasWinner = decided && (conclusion?.ready ?? false);
+  const isLeading = decided && !(conclusion?.ready ?? false);
+
+  // Comments sit inline, immediately before the call: make-pot reads the
+  // minified bundle, where only a leading comment stays attached to its string.
+  const winnerTemplate = () => {
+    if (controlWon) {
+      return /* translators: 1: variant name, 2: conversion rate, 3: confidence percentage. */ __('%1$s is winning — the change tested worse, so keep the original page. %2$s%% conv. rate at %3$s%% confidence.', 'spliteezy');
+    }
+
+    return /* translators: 1: variant name, 2: conversion rate, 3: confidence percentage. */ __('%1$s is winning — %2$s%% conv. rate at %3$s%% confidence.', 'spliteezy');
+  };
 
   const testConfidence = statistics?.confidence ?? null;
   const confidenceLowData = !(statistics?.has_enough_data ?? false);
+
+  const minVisitors = statistics?.min_visitors_per_variant ?? 30;
+  const currentVisitors = statistics?.current_visitors_per_variant ?? 0;
+  const requiredVisitors = statistics?.required_visitors_per_variant ?? null;
+  const daysLeft = statistics?.days_to_significance ?? null;
+  // Past the planned sample there is no progress left to report, and nothing
+  // to announce either — the confidence figure is still live and says more
+  // than any "we couldn't call it" line would.
+  const sampleComplete = (statistics?.progress_percent ?? 0) >= 100;
+  // The server owns the line — it also gates the equivalence verdict, and the
+  // two must never disagree. Falls back for a payload frozen before the flag.
+  const lowTraffic = statistics?.low_traffic ?? (statistics?.detectable_lift_percent ?? 0) >= 25;
+  // Too few visitors is a progress story; enough visitors but too few
+  // conversions among them is not.
+  const shortOnVisitors = currentVisitors < minVisitors;
+
+  // Built from the reason key, not the server's message: API text is English.
+  const holdMessage = conclusion?.reason === 'runtime'
+    ? __('A winner is not called until the test has covered whole weeks, so one unusual week cannot decide it.', 'spliteezy')
+    : conclusion?.reason === 'evidence'
+      ? __('This lead is still within the range chance produces on a part-finished test.', 'spliteezy')
+      : null;
   const controlRate = conversionRate(control.conversions ?? 0, control.visitors ?? 0);
 
   const hasUneditedVariants = variants.some((v) => !v.is_control && v.needs_edit);
@@ -442,17 +484,16 @@ export default function TestDetail({ config, testId, onBack, onError, onOpenTest
       {/* ── Winner banner ── */}
       {hasWinner && (
         <div className="eezy-banner eezy-banner--winner">
-          <span className="eezy-banner__badge">A</span>
+          <span className="eezy-banner__badge">{(variantName(winnerVariant) || 'A').charAt(0).toUpperCase()}</span>
           <span style={{ flex: 1 }}>
             {sprintf(
-              /* translators: 1: variant name, 2: conversion rate, 3: confidence percentage. */
-              __('%1$s is winning — %2$s%% conv. rate at %3$s%% confidence.', 'spliteezy'),
+              winnerTemplate(),
               variantName(winnerVariant) || __('Variant A', 'spliteezy'),
               Number(winnerStats.conversion_rate).toFixed(2),
-              Math.round(winnerStats.confidence)
+              Number(winnerStats.confidence).toFixed(1)
             )}
           </span>
-          {['ended', 'winner'].includes(test.status) && winnerVariant.post_id && (
+          {!controlWon && ['ended', 'winner'].includes(test.status) && winnerVariant.post_id && (
             <button
               className="eezy-btn eezy-btn--primary eezy-btn--sm"
               disabled={actioning}
@@ -461,6 +502,56 @@ export default function TestDetail({ config, testId, onBack, onError, onOpenTest
               {__('Apply to website', 'spliteezy')}
             </button>
           )}
+        </div>
+      )}
+
+      {/* ── Finished with no winner to find ── */}
+      {verdict?.type === 'equivalent' && (
+        <div className="eezy-notice eezy-notice--info">
+          <strong>{__('We could not call a winner', 'spliteezy')}</strong>
+          {verdict.message && <span style={{ display: 'block', marginTop: 2 }}>{verdict.message}</span>}
+        </div>
+      )}
+
+      {/* ── Where the test is up to ── */}
+      {!hasWinner && verdict?.type !== 'equivalent' && requiredVisitors !== null && currentVisitors > 0 && (!sampleComplete || lowTraffic) && (
+        <div className="eezy-notice eezy-notice--info">
+          {!sampleComplete && (
+            <span>
+              {sprintf(
+                /* translators: 1: visitors so far, 2: visitors needed. */
+                __('%1$s of %2$s visitors per variant', 'spliteezy'),
+                currentVisitors.toLocaleString(),
+                requiredVisitors.toLocaleString()
+              )}
+              {daysLeft !== null && ` · ${sprintf(
+                /* translators: %d: number of days. */
+                __('about %d days left at current traffic', 'spliteezy'),
+                daysLeft
+              )}`}
+            </span>
+          )}
+          {lowTraffic && (
+            <span style={{ display: 'block', marginTop: sampleComplete ? 0 : 4 }}>
+              {__('This page has low traffic — test bolder changes, as small tweaks will not show up clearly here.', 'spliteezy')}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* ── Leading, but not final ── */}
+      {isLeading && (
+        <div className="eezy-banner eezy-banner--warning">
+          <span style={{ flex: 1 }}>
+            <strong>
+              {sprintf(
+                /* translators: %s: variant name. */
+                __('%s is ahead — not final yet', 'spliteezy'),
+                variantName(winnerVariant) || __('Variant A', 'spliteezy')
+              )}
+            </strong>
+            {holdMessage && <span style={{ display: 'block', marginTop: 2 }}>{holdMessage}</span>}
+          </span>
         </div>
       )}
 
@@ -491,8 +582,16 @@ export default function TestDetail({ config, testId, onBack, onError, onOpenTest
         )}
         <InfoCard
           label={__('Confidence', 'spliteezy')}
-          value={testConfidence !== null && !confidenceLowData ? `~${Math.round(testConfidence)}%` : '—'}
-          sub={sprintf(/* translators: %d: confidence threshold percentage. */ __('Target: %d%%', 'spliteezy'), test.confidence_threshold ?? 95)}
+          value={testConfidence !== null && !confidenceLowData
+            ? `${testConfidence.toFixed(1)}%`
+            : shortOnVisitors
+              ? `${currentVisitors.toLocaleString()} / ${minVisitors.toLocaleString()}`
+              : __('Collecting', 'spliteezy')}
+          sub={testConfidence !== null && !confidenceLowData
+            ? sprintf(/* translators: %d: confidence threshold percentage. */ __('Target: %d%%', 'spliteezy'), test.confidence_threshold ?? 95)
+            : shortOnVisitors
+              ? __('Visitors per variant before this can be measured', 'spliteezy')
+              : __('Not enough conversion data yet to measure', 'spliteezy')}
           info={sprintf(
             /* translators: %d: confidence threshold percentage. */
             __('How certain we are that the difference between variants is real and not random chance. When it crosses your %d%% threshold, a winner can be declared.', 'spliteezy'),
@@ -546,7 +645,10 @@ export default function TestDetail({ config, testId, onBack, onError, onOpenTest
             const isControl = !!v.is_control;
             const sig = isControl ? null : statsByVariantId[v.id];
             const rate = conversionRate(v.conversions ?? 0, v.visitors ?? 0);
-            const uplift = isControl ? null : relativeUplift(rate, controlRate);
+            // Straight from the server: it is measured week by week, so a
+            // rate-vs-rate subtraction here would disagree with every other
+            // figure on the page.
+            const uplift = isControl ? null : (sig?.relative_uplift ?? null);
             const viewUrl = isControl ? test.target_url : null;
             const editUrl = !isControl && v.post_id && test.status !== 'active'
               ? `${config.admin_url}post.php?post=${v.post_id}&action=edit`

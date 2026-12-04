@@ -201,6 +201,25 @@ class Client
     }
 
     /**
+     * Whether the last failure is worth queueing for another attempt.
+     *
+     * A refusal the API means (a rejected key, a malformed batch) will be
+     * refused again forever, and buffering it would grow the queue without
+     * bound. Only being unable to reach the API, or reaching one that is
+     * broken, is retryable.
+     */
+    public function last_failure_was_retryable(): bool
+    {
+        $status = (int) ($this->last_error['status'] ?? 0);
+
+        // 0 means the request never reached the API at all — a network error or
+        // timeout, which is exactly the case worth holding on to. A 429 is the
+        // API asking for the same batch later: dropping it would lose events
+        // precisely when a site is at its busiest.
+        return $status === 0 || $status === 429 || $status >= 500;
+    }
+
+    /**
      * Revoke this site's API key server-side (called on Disconnect).
      */
     public function disconnect(): bool
@@ -348,6 +367,7 @@ class Client
             'X-Spliteezy-Signature' => $signature,
             'X-Spliteezy-Domain' => wp_parse_url(home_url(), PHP_URL_HOST),
             'X-Spliteezy-Plugin-Version' => SPLITEEZY_VERSION,
+            'X-Spliteezy-Timezone' => wp_timezone_string(),
             'Accept' => 'application/json',
         ];
     }
@@ -365,15 +385,21 @@ class Client
     /**
      * Disable SSL verification for local development endpoints.
      * .test / localhost / 127.0.0.1 use self-signed certs that PHP rejects.
+     *
+     * The host must BE a local name or END in a local TLD. A substring match
+     * would also switch verification off for a public host that merely
+     * contains one, such as "api.testing.example.com" or "localhost.example.com".
      */
     public static function should_verify_ssl(string $url): bool
     {
-        $host = wp_parse_url($url, PHP_URL_HOST) ?? '';
+        $host = strtolower(trim((string) wp_parse_url($url, PHP_URL_HOST), '[]'));
 
-        $local_patterns = ['.test', '.local', '.localhost', 'localhost', '127.0.0.1', '::1'];
+        if (in_array($host, ['localhost', '127.0.0.1', '::1'], true)) {
+            return false;
+        }
 
-        foreach ($local_patterns as $pattern) {
-            if (str_contains($host, $pattern)) {
+        foreach (['.test', '.local', '.localhost'] as $suffix) {
+            if (substr($host, -strlen($suffix)) === $suffix) {
                 return false;
             }
         }

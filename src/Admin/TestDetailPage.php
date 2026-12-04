@@ -4,8 +4,10 @@ namespace Spliteezy\Admin;
 
 use Spliteezy\Api\Client;
 use Spliteezy\Api\Manifest;
+use Spliteezy\Core\BuilderCompat;
 use Spliteezy\Core\Options;
 use Spliteezy\Core\VariantCloner;
+use Spliteezy\Core\WooCommerceCompat;
 
 defined('ABSPATH') || exit;
 
@@ -97,7 +99,7 @@ class TestDetailPage
             $ok = $client->delete_test($test_id);
 
             if ($ok) {
-                Manifest::flush();
+                Manifest::refresh();
                 wp_send_json_success(['action' => 'deleted']);
             }
 
@@ -129,7 +131,7 @@ class TestDetailPage
             $ok = $client->update_test($test_id, $payload);
 
             if ($ok) {
-                Manifest::flush();
+                Manifest::refresh();
                 wp_send_json_success(['action' => 'update']);
             }
 
@@ -157,7 +159,7 @@ class TestDetailPage
 
         if ($ok) {
             $this->sync_variant_post_status($test_id, $new_status);
-            Manifest::flush();
+            Manifest::refresh();
             wp_send_json_success(['action' => $action]);
         } else {
             $error = $client->last_error();
@@ -238,23 +240,26 @@ class TestDetailPage
 
         update_post_meta($clone_id, '_spliteezy_test_id', $new_test_id);
         update_post_meta($clone_id, '_spliteezy_test_status', 'draft');
-        Manifest::flush();
+        Manifest::refresh();
 
         wp_send_json_success(['action' => 'clone', 'test_id' => $new_test_id]);
     }
 
     /**
-     * Keep _spliteezy_test_status and WP post_status in sync for all variant posts.
-     * Active tests publish the variant; every other status keeps it draft so it
-     * cannot be accessed directly on the frontend.
+     * Record the test's status on each of its variant posts.
+     *
+     * The WordPress status is deliberately not part of this: a variant stays a
+     * draft whether or not its test is running, so it never has a public URL
+     * at any point in its life. This used to publish one for an active test,
+     * which is how a variant ended up indexed. Draft is forced rather than
+     * assumed, so a variant left published by an older version is repaired the
+     * first time its test changes state.
      */
     private function sync_variant_post_status(string $test_id, string $status): void
     {
-        $wp_status = $status === 'active' ? 'publish' : 'draft';
-
         foreach ($this->get_variant_post_ids($test_id) as $post_id) {
             update_post_meta($post_id, '_spliteezy_test_status', $status);
-            wp_update_post(['ID' => $post_id, 'post_status' => $wp_status]);
+            wp_update_post(['ID' => $post_id, 'post_status' => 'draft']);
         }
     }
 
@@ -318,11 +323,15 @@ class TestDetailPage
             wp_send_json_error(__('Original post not found.', 'spliteezy'));
         }
 
-        wp_update_post([
+        // Slashed because wp_update_post() strips one level: unslashed, every
+        // backslash in the winning content would be lost on the live page.
+        // The title goes too — it is part of what the variant's visitors saw.
+        wp_update_post(wp_slash([
             'ID' => $original_id,
+            'post_title' => $variant->post_title,
             'post_content' => $variant->post_content,
             'post_excerpt' => $variant->post_excerpt,
-        ]);
+        ]));
 
         // Copy all non-internal meta from the variant to the original, overwriting
         // any existing values so SEO fields (Yoast, RankMath, AIOSEO, etc.) are applied.
@@ -330,21 +339,32 @@ class TestDetailPage
         foreach ($meta as $key => $values) {
             if (
                 strpos($key, '_edit_') === 0 ||
-                strpos($key, '_wp_') === 0 ||
-                strpos($key, '_spliteezy_') === 0
+                (strpos($key, '_wp_') === 0 && $key !== '_wp_page_template') ||
+                strpos($key, '_spliteezy_') === 0 ||
+                BuilderCompat::is_generated_meta($key) ||
+                WooCommerceCompat::is_live_state_meta($key)
             ) {
                 continue;
             }
 
             delete_post_meta($original_id, $key);
 
+            // Raw rows come back serialized and unslashed. Handing them over
+            // as they are would serialize arrays a second time and strip the
+            // backslashes out of page-builder JSON.
             foreach ($values as $value) {
-                add_post_meta($original_id, $key, $value);
+                add_post_meta($original_id, $key, wp_slash(maybe_unserialize($value)));
             }
         }
 
+        WooCommerceCompat::apply_variation_prices($variant_post_id, $original_id);
+
+        // The original's builder caches were built from the content it
+        // just lost; left in place the live page keeps showing the old one.
+        BuilderCompat::forget_generated_output($original_id);
+
         wp_trash_post($variant_post_id);
-        Manifest::flush();
+        Manifest::refresh();
 
         wp_send_json_success(['action' => 'applied', 'original_id' => $original_id]);
     }

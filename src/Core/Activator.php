@@ -2,6 +2,8 @@
 
 namespace Spliteezy\Core;
 
+use Spliteezy\Tracking\EventBuffer;
+
 defined('ABSPATH') || exit;
 
 class Activator
@@ -32,17 +34,30 @@ class Activator
 
         // Grant initial WP role capabilities.
         Options::sync_role_caps();
+
+        EventBuffer::install();
+
+        // Drains anything the API could not accept while it was unreachable.
+        if (! wp_next_scheduled('spliteezy_flush_event_buffer')) {
+            wp_schedule_event(time() + 300, 'spliteezy_five_minutes', 'spliteezy_flush_event_buffer');
+        }
     }
 
     public static function deactivate(): void
     {
         flush_rewrite_rules();
+        wp_clear_scheduled_hook('spliteezy_flush_event_buffer');
+        wp_clear_scheduled_hook('spliteezy_refresh_manifest');
+        wp_clear_scheduled_hook(DeliveryCheck::HOOK);
     }
 
     public static function uninstall(): void
     {
         delete_option('spliteezy_settings');
         delete_option('spliteezy_rocket_config_pending');
+        delete_option('spliteezy_has_variants');
+        delete_option('spliteezy_delivery_check');
+        EventBuffer::uninstall();
         delete_transient('spliteezy_manifest');
 
         // Revoke all Spliteezy capabilities from all roles.

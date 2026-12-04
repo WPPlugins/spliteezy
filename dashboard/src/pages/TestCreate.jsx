@@ -9,6 +9,7 @@ const GOAL_TYPES = [
   { type: 'element_view',    planKey: 'goal_element_view',    label: () => __('Element view', 'spliteezy'),         desc: () => __('Element scrolls into view', 'spliteezy') },
   { type: 'video_play',      planKey: 'goal_video_play',      label: () => __('Video play', 'spliteezy'),           desc: () => __('YouTube, Vimeo or WP video', 'spliteezy') },
   { type: 'form_submission', planKey: 'goal_form_submission', label: () => __('Form submission', 'spliteezy'),      desc: () => __('Any form or by selector', 'spliteezy') },
+  { type: 'purchase',        planKey: 'goal_purchase',        label: () => __('Purchase', 'spliteezy'),             desc: () => __('Places a WooCommerce order', 'spliteezy'), requires: 'woocommerce' },
   { type: 'external_event',  planKey: 'goal_external_event',  label: () => __('Custom GA4/GTM event', 'spliteezy'), desc: () => __('Via Spliteezy.trackEvent()', 'spliteezy') },
 ];
 
@@ -31,11 +32,12 @@ const START_OPTIONS = [
   { value: 'draft',     label: () => __('Save as draft', 'spliteezy'),      desc: () => __('Set up now, start manually later', 'spliteezy')  },
 ];
 
-export default function TestCreate({ config, onBack, onOpenTest }) {
-  const [step, setStep] = useState('pick');
+export default function TestCreate({ config, onBack, onOpenTest, initialPost = null }) {
+  // Arriving from "A/B test this page" skips the picker: the page is known.
+  const [step, setStep] = useState(initialPost ? 'configure' : 'pick');
   const [form, setForm] = useState({
-    post:          null,
-    name:          '',
+    post:          initialPost,
+    name:          initialPost ? sprintf(/* translators: %s: post title. */ __('%s — A/B Test', 'spliteezy'), initialPost.title) : '',
     split:         50,
     goalType:      'scroll_depth',
     goalPercent:   50,
@@ -48,6 +50,8 @@ export default function TestCreate({ config, onBack, onOpenTest }) {
     scrollCustom:  false,
     timeCustom:    false,
     startMode:     'now',
+    endMode:       'manual',
+    endAt:         '',
     scheduledAt:   '',
   });
 
@@ -238,18 +242,21 @@ function ConfigureStep({ config, form, update, onBack, onNext }) {
     return g.planKey !== null && !plan[g.planKey];
   }
 
+  // Goals that need something this site does not have are not offered at all.
+  const goalTypes = GOAL_TYPES.filter((g) => !g.requires || config[g.requires]);
+
   // If the pre-selected goal type is locked, reset to first available.
   useEffect(() => {
-    const current = GOAL_TYPES.find((g) => g.type === form.goalType);
+    const current = goalTypes.find((g) => g.type === form.goalType);
     if (current && isGoalLocked(current)) {
-      const first = GOAL_TYPES.find((g) => !isGoalLocked(g));
+      const first = goalTypes.find((g) => !isGoalLocked(g));
       if (first) update('goalType', first.type);
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const canNext = (() => {
     if (!form.name.trim()) return false;
-    const currentGoal = GOAL_TYPES.find((g) => g.type === form.goalType);
+    const currentGoal = goalTypes.find((g) => g.type === form.goalType);
     if (currentGoal && isGoalLocked(currentGoal)) return false;
     if (form.goalType === 'page_reached')   return form.goalUrl.trim().length > 0;
     if (form.goalType === 'click') {
@@ -330,7 +337,7 @@ function ConfigureStep({ config, form, update, onBack, onNext }) {
             {__('What action counts as a conversion for this test?', 'spliteezy')}
           </p>
           <div className="eezy-goal-grid">
-            {GOAL_TYPES.map((g) => {
+            {goalTypes.map((g) => {
               const locked = isGoalLocked(g);
               if (locked) {
                 return (
@@ -609,6 +616,14 @@ function GoalConfig({ form, update }) {
     );
   }
 
+  if (form.goalType === 'purchase') {
+    return (
+      <div className="eezy-goal-note">
+        {__('Counts a conversion when a visitor who saw this test places a WooCommerce order. For a product test, only orders containing that product count. Recorded on your server, so it works with any payment gateway and needs no thank-you page.', 'spliteezy')}
+      </div>
+    );
+  }
+
   if (form.goalType === 'external_event') {
     const eventName = form.goalEventName || 'purchase';
     return (
@@ -638,6 +653,24 @@ function GoalConfig({ form, update }) {
   return null;
 }
 
+const END_OPTIONS = [
+  {
+    value: 'manual',
+    label: () => __('I decide', 'spliteezy'),
+    desc:  () => __('The test runs until you stop it. You choose the winner.', 'spliteezy'),
+  },
+  {
+    value: 'confidence',
+    label: () => __('Automatically, once confident', 'spliteezy'),
+    desc:  () => __('Spliteezy stops the test when a winner is clear. Your content is never changed for you.', 'spliteezy'),
+  },
+  {
+    value: 'datetime',
+    label: () => __('On a date I choose', 'spliteezy'),
+    desc:  () => __('The test stops at a set moment, whatever the result looks like.', 'spliteezy'),
+  },
+];
+
 // ── Step 3: Schedule + submit ───────────────────────────────────────────────
 
 function ScheduleStep({ config, form, update, onBack, onSuccess }) {
@@ -646,10 +679,13 @@ function ScheduleStep({ config, form, update, onBack, onSuccess }) {
 
   const plan        = config.plan ?? {};
   const canSchedule = plan.scheduling ?? false;
+  const canAutoEnd  = plan.auto_end ?? false;
+  const autoEndMinPlan = plan.feature_min_plans?.auto_end ?? 'Pro';
   const schedulingMinPlan = plan.feature_min_plans?.scheduling ?? 'Pro';
   const testsLimit  = plan.tests_limit ?? -1;
   const atTestLimit = testsLimit > 0 && (plan.tests_used ?? 0) >= testsLimit;
-  const canSubmit   = form.startMode !== 'scheduled' || form.scheduledAt;
+  const canSubmit   = (form.startMode !== 'scheduled' || form.scheduledAt)
+    && (form.endMode !== 'datetime' || form.endAt);
 
   // All slots busy: starting immediately is off the table, but drafting and
   // scheduling always work — the test simply waits for a free slot.
@@ -687,6 +723,8 @@ function ScheduleStep({ config, form, update, onBack, onSuccess }) {
       goal_seconds:    form.goalSeconds,
       goal_event_name: form.goalEventName,
       start_mode:      form.startMode,
+      end_mode:        canAutoEnd || form.endMode === 'datetime' ? form.endMode : 'manual',
+      end_value:       form.endMode === 'datetime' ? form.endAt : null,
       scheduled_at:    form.startMode === 'scheduled' ? form.scheduledAt : null,
     }));
     try {
@@ -753,6 +791,56 @@ function ScheduleStep({ config, form, update, onBack, onSuccess }) {
               type="datetime-local"
               value={form.scheduledAt}
               onChange={(e) => update('scheduledAt', e.target.value)}
+              min={new Date().toISOString().slice(0, 16)}
+              className="eezy-form-input eezy-form-input--auto"
+            />
+          </div>
+        )}
+      </div>
+
+      <div>
+        <p className="eezy-form-label">{__('When should the test end?', 'spliteezy')}</p>
+        <div className="eezy-start-options">
+          {END_OPTIONS.map((opt) => {
+            // Only the statistical stop is a paid capability; picking a
+            // moment needs no inference.
+            const locked = opt.value === 'confidence' && !canAutoEnd;
+            return (
+              <div key={opt.value} className={locked ? 'eezy-plan-gate-wrap' : ''}>
+                <label className={`eezy-start-option ${form.endMode === opt.value ? 'eezy-start-option--active' : ''} ${locked ? 'eezy-start-option--locked' : ''}`}>
+                  <input
+                    type="radio"
+                    name="endMode"
+                    value={opt.value}
+                    checked={form.endMode === opt.value}
+                    onChange={() => !locked && update('endMode', opt.value)}
+                    disabled={locked}
+                  />
+                  <div>
+                    <div className="eezy-start-option__label">{opt.label()}</div>
+                    <div className="eezy-start-option__desc">{opt.desc()}</div>
+                  </div>
+                </label>
+                {locked && (
+                  <div className="eezy-plan-gate-overlay">
+                    <span className="eezy-plan-gate-overlay__lock">🔒</span>
+                    <span className="eezy-plan-gate-overlay__text">
+                      {sprintf(/* translators: %s: plan name. */ __('Ending a test automatically needs the %s plan.', 'spliteezy'), autoEndMinPlan)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {form.endMode === 'datetime' && (
+          <div className="eezy-datetime-field">
+            <label className="eezy-form-label--sm">{__('Finish date & time', 'spliteezy')}</label>
+            <input
+              type="datetime-local"
+              value={form.endAt}
+              onChange={(e) => update('endAt', e.target.value)}
               min={new Date().toISOString().slice(0, 16)}
               className="eezy-form-input eezy-form-input--auto"
             />

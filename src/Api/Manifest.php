@@ -3,8 +3,10 @@
 namespace Spliteezy\Api;
 
 use Spliteezy\Core\CacheCompat;
+use Spliteezy\Core\DeliveryCheck;
 use Spliteezy\Core\Options;
 use Spliteezy\Core\VaryRenderer;
+use Spliteezy\PostTypes\VariantPostType;
 
 defined('ABSPATH') || exit;
 
@@ -26,13 +28,54 @@ class Manifest
     private const TTL_SECONDS = 300; // 5 minutes
 
     /**
+     * Held while one request refreshes the manifest, and left in place after
+     * a failed refresh so the next attempt waits instead of following straight
+     * behind it.
+     */
+    private const REFRESH_LOCK = 'spliteezy_manifest_refreshing';
+
+    private const REFRESH_LOCK_SECONDS = 30;
+
+    /** How long a failed refresh is left alone before the API is tried again. */
+    private const FAILURE_BACKOFF_SECONDS = 60;
+
+    /**
+     * The manifest resolved for this request. Three subsystems ask for it on
+     * a tested page, and a transient is two option reads on a site without a
+     * persistent object cache.
+     *
+     * @var array{0: array<string, mixed>|null}|null
+     */
+    private static ?array $resolved = null;
+
+    /**
      * Returns null only when the API has never been reachable. A transient
      * API failure falls back to the last successful fetch instead of
      * reporting "no active tests".
      *
+     * Only one request at a time pays for the refresh, and a failed refresh
+     * is not retried for a minute. The fetch runs inside a visitor's page
+     * load, so without that an unreachable API would add its full timeout to
+     * every page view on the site for as long as the outage lasted.
+     *
      * @return array<string, mixed>|null
      */
     public static function get(): ?array
+    {
+        if (self::$resolved !== null) {
+            return self::$resolved[0];
+        }
+
+        $manifest = self::resolve();
+        self::$resolved = [$manifest];
+
+        return $manifest;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private static function resolve(): ?array
     {
         $cached = get_transient(self::TRANSIENT_KEY);
 
@@ -40,79 +83,47 @@ class Manifest
             return $cached;
         }
 
+        if (get_transient(self::REFRESH_LOCK)) {
+            return self::last_good();
+        }
+
+        set_transient(self::REFRESH_LOCK, 1, self::REFRESH_LOCK_SECONDS);
+
         $manifest = (new Client)->get_manifest();
 
         if (is_array($manifest)) {
             set_transient(self::TRANSIENT_KEY, $manifest, self::TTL_SECONDS);
             update_option(self::LAST_GOOD_OPTION, $manifest, false);
-            self::sync_variant_post_statuses($manifest);
+            delete_transient(self::REFRESH_LOCK);
+            self::demote_variant_posts();
             self::purge_page_cache_if_changed($manifest);
 
             return $manifest;
         }
 
+        set_transient(self::REFRESH_LOCK, 1, self::FAILURE_BACKOFF_SECONDS);
+
+        return self::last_good();
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private static function last_good(): ?array
+    {
         $last_good = get_option(self::LAST_GOOD_OPTION, null);
 
         return is_array($last_good) ? $last_good : null;
     }
 
     /**
-     * Publishes each active test's variant and drafts one whose test isn't
-     * active anymore. See CLAUDE.md's Architecture Rationale for why.
-     *
-     * @param  array<string, mixed>  $manifest
+     * Ongoing self-heal, alongside the one-off repair in
+     * `VariantPostType::maintain()`: a variant published by hand from wp-admin
+     * would otherwise stay addressable, since nothing else demotes it.
      */
-    private static function sync_variant_post_statuses(array $manifest): void
+    private static function demote_variant_posts(): void
     {
-        $active_variant_ids = [];
-
-        foreach ($manifest['tests'] ?? [] as $test) {
-            if (($test['status'] ?? null) !== 'active') {
-                continue;
-            }
-
-            foreach ($test['variants'] ?? [] as $variant) {
-                $post_id = (int) ($variant['post_id'] ?? 0);
-
-                if (! empty($variant['is_control']) || ! $post_id) {
-                    continue;
-                }
-
-                $active_variant_ids[] = $post_id;
-            }
-        }
-
-        foreach ($active_variant_ids as $post_id) {
-            $post = get_post($post_id);
-
-            if (
-                ($post instanceof \WP_Post)
-                && $post->post_status === 'draft'
-                && get_post_meta($post_id, '_spliteezy_variant', true)
-            ) {
-                wp_update_post(['ID' => $post_id, 'post_status' => 'publish']);
-            }
-        }
-
-        global $wpdb;
-
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- must bypass pre_get_posts, which hides every variant post from WP_Query.
-        $published_variant_ids = $wpdb->get_col(
-            $wpdb->prepare(
-                "SELECT p.ID FROM {$wpdb->posts} p
-                INNER JOIN {$wpdb->postmeta} pm ON pm.post_id = p.ID
-                WHERE pm.meta_key = %s AND pm.meta_value = %s AND p.post_status = %s",
-                '_spliteezy_variant',
-                '1',
-                'publish'
-            )
-        );
-
-        foreach ($published_variant_ids as $post_id) {
-            if (! in_array((int) $post_id, $active_variant_ids, true)) {
-                wp_update_post(['ID' => (int) $post_id, 'post_status' => 'draft']);
-            }
-        }
+        VariantPostType::demote_addressable_variants();
     }
 
     /**
@@ -197,6 +208,7 @@ class Manifest
 
         if (! empty($vary_cookies) || ! empty($previous_vary)) {
             CacheCompat::refresh_wp_rocket_config();
+            CacheCompat::refresh_wp_optimize_config();
         }
 
         update_option(self::STATE_OPTION, [
@@ -205,11 +217,47 @@ class Manifest
             'excluded_targets' => $excluded_targets,
             'vary_cookies' => array_keys($vary_cookies),
         ], false);
+
+        DeliveryCheck::schedule(array_merge($previous_targets, $targets));
     }
 
+    /**
+     * Also clears the refresh lock, so an explicit flush — a test created or
+     * changed, the app's push — is honoured at once rather than waiting out a
+     * backoff.
+     */
     public static function flush(): void
     {
         delete_transient(self::TRANSIENT_KEY);
+        delete_transient(self::REFRESH_LOCK);
+        self::$resolved = null;
+    }
+
+    /**
+     * Flush and refetch in the same request, so the page-cache purge that a
+     * changed manifest triggers happens now. A bare flush() leaves the purge
+     * to the next request that reads the manifest — and on a site whose
+     * pages are all served from cache, that request may not come for hours,
+     * which leaves a started test not running or an ended one still live.
+     */
+    public static function refresh(): void
+    {
+        self::flush();
+        self::get();
+    }
+
+    /**
+     * Scheduled refresh. Tests also change without the plugin being told —
+     * the app ends them automatically, starts scheduled ones, and pauses a
+     * site over its plan limit — and only a request that reaches PHP reads
+     * the manifest. With every tested page cached (cache-per-variant and
+     * cache-safe delivery) nothing may reach it, so the cron asks instead.
+     */
+    public static function refresh_from_cron(): void
+    {
+        if (Options::is_configured()) {
+            self::get();
+        }
     }
 
     /**
@@ -236,6 +284,30 @@ class Manifest
         }
 
         return $ids;
+    }
+
+    /**
+     * The active test targeting a post, from locally-held manifest data
+     * only. For admin surfaces that render on every list row or page load
+     * and must never wait on, or trigger, an API call.
+     *
+     * @return array<string, mixed>|null
+     */
+    public static function local_active_test_for_post(int $post_id): ?array
+    {
+        $manifest = get_transient(self::TRANSIENT_KEY);
+
+        if (! is_array($manifest)) {
+            $manifest = get_option(self::LAST_GOOD_OPTION, null);
+        }
+
+        foreach (is_array($manifest) ? ($manifest['tests'] ?? []) : [] as $test) {
+            if (($test['status'] ?? null) === 'active' && (int) ($test['target_post_id'] ?? 0) === $post_id) {
+                return $test;
+            }
+        }
+
+        return null;
     }
 
     /**

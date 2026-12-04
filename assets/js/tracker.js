@@ -4,8 +4,7 @@
  * Responsibilities:
  *  - Fire a page_view event on load.
  *  - Detect goal-page visits.
- *  - Track scroll depth (25 / 50 / 75 / 100%).
- *  - Track time on page (10s, 30s, 60s milestones).
+ *  - Track scroll-depth and time-on-page goals at each goal's own threshold.
  *  - Track element visibility (via IntersectionObserver).
  *  - Track clicks on configured CSS selectors.
  *  - Track video play (YouTube, Vimeo, HTML5 <video>).
@@ -87,11 +86,62 @@
     return id;
   }
 
+  // ── Consent ────────────────────────────────────────────────────────────────
+  //
+  // Same check as Consent::js_function() on the PHP side — keep the two in
+  // step. cfg.consent is null when the site has no WP Consent API, and then
+  // nothing is gated.
+
+  function eezyConsent(c) {
+    if (!c) return true;
+    try {
+      const m = eezyGetCookie(c.prefix + '_' + c.category);
+      if (m !== null) return m === 'allow';
+      const type = window.wp_consent_type || c.type || '';
+      return !type || type.indexOf('optout') !== -1;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // ── Exposure memory ────────────────────────────────────────────────────────
+  //
+  // Records which variant of which test this visitor was actually served, so
+  // a conversion that happens on the server later (a WooCommerce order) can be
+  // credited to the right arm — and only for tests the visitor really saw.
+  // Format: testId.variantId entries joined by "_", newest last, capped.
+
+  // The name and cap live inside the function on purpose: boot() runs
+  // further up, before any const declared at this level is initialised.
+  function eezyRememberExposure(ctx) {
+    const EXPOSURE_COOKIE = 'spliteezy_exp';
+    const EXPOSURE_MAX = 8;
+
+    if (!ctx.test_id || !ctx.variant_id) return;
+
+    const uuid = /^[a-f0-9-]{36}$/i;
+    if (!uuid.test(ctx.test_id) || !uuid.test(ctx.variant_id)) return;
+
+    const entries = (eezyGetCookie(EXPOSURE_COOKIE) || '').split('_').filter(function (entry) {
+      return entry && entry.split('.')[0] !== ctx.test_id;
+    });
+    entries.push(ctx.test_id + '.' + ctx.variant_id);
+
+    document.cookie = EXPOSURE_COOKIE + '=' + entries.slice(-EXPOSURE_MAX).join('_') +
+      '; path=/; max-age=2592000; samesite=lax' + (location.protocol === 'https:' ? '; secure' : '');
+  }
+
   function boot(ctx) {
+
+  // No consent: no cookie, no events. Tracking starts on the next page load
+  // after the visitor accepts.
+  if (!eezyConsent(cfg.consent)) return;
 
   if (!ctx.visitor_id) {
     ctx.visitor_id = eezyVisitorId();
   }
+
+  eezyRememberExposure(ctx);
 
   // ── Event queue ────────────────────────────────────────────────────────────
 
@@ -207,55 +257,78 @@
   });
 
   // ── Scroll depth ───────────────────────────────────────────────────────────
+  //
+  // A goal fires at its own threshold, not at the next milestone above it —
+  // a 60% goal used to wait for the 75% milestone and under-count.
 
-  const scrollMilestones = [25, 50, 75, 100];
-  const scrollFired = new Set();
+  const scrollGoals = goals.filter(function (g) {
+    return g.type === 'scroll_depth' && Number(g.percent) > 0;
+  });
   const scrollGoalsFired = new Set();
+  let scrollTicking = false;
 
-  function onScroll() {
-    const scrolled = window.scrollY + window.innerHeight;
+  function checkScroll() {
+    scrollTicking = false;
+
     const total = document.documentElement.scrollHeight;
-    const pct = Math.round((scrolled / total) * 100);
+    if (!total) return;
 
-    scrollMilestones.forEach(function (milestone) {
-      if (pct >= milestone && !scrollFired.has(milestone)) {
-        scrollFired.add(milestone);
-        push('scroll', { percent: milestone });
+    const pct = Math.round(((window.scrollY + window.innerHeight) / total) * 100);
 
-        goals.forEach(function (goal) {
-          if (goal.type !== 'scroll_depth') return;
-          if (scrollGoalsFired.has(goal.id)) return;
-          // Fire when the user first reaches the goal's threshold.
-          if (goal.percent <= milestone) {
-            scrollGoalsFired.add(goal.id);
-            push('goal_page', { goal_id: goal.id, percent: goal.percent });
-          }
-        });
-      }
+    scrollGoals.forEach(function (goal) {
+      if (scrollGoalsFired.has(goal.id) || pct < Number(goal.percent)) return;
+      scrollGoalsFired.add(goal.id);
+      push('goal_page', { goal_id: goal.id, percent: goal.percent });
     });
+
+    if (scrollGoalsFired.size === scrollGoals.length) {
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
+    }
   }
 
-  window.addEventListener('scroll', onScroll, { passive: true });
+  // One measurement per frame: reading scrollHeight on every scroll event
+  // forces a layout each time.
+  function onScroll() {
+    if (scrollTicking) return;
+    scrollTicking = true;
+    window.requestAnimationFrame(checkScroll);
+  }
+
+  // Nothing is measured, and nothing is sent, on a page with no scroll goal.
+  // The 25/50/75/100% milestones used to be reported for every visitor, but
+  // no report reads them — they were most of the requests the tracker made.
+  //
+  // The depth is also read once the page has loaded, and again when the
+  // window is resized: a page that fits on the screen never fires a scroll
+  // event, so a goal on it could not convert for anyone, although every
+  // visitor has seen all of it.
+  if (scrollGoals.length) {
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll, { passive: true });
+
+    if (document.readyState === 'complete') {
+      onScroll();
+    } else {
+      window.addEventListener('load', onScroll, { once: true });
+    }
+  }
 
   // ── Time on page ───────────────────────────────────────────────────────────
+  //
+  // Each goal gets its own timer. Goals used to ride on the 10/30/60s
+  // milestones, so a 45s goal fired at 60s and anything above 60s never
+  // fired at all.
 
-  const timeMilestones = [10, 30, 60];
-  const timeGoalsFired = new Set();
+  goals.forEach(function (goal) {
+    if (goal.type !== 'time_on_page') return;
 
-  timeMilestones.forEach(function (seconds) {
+    const seconds = Number(goal.seconds);
+    if (!(seconds > 0)) return;
+
     setTimeout(function () {
       if (document.visibilityState === 'hidden') return;
-      push('time_on_page', { seconds });
-
-      goals.forEach(function (goal) {
-        if (goal.type !== 'time_on_page') return;
-        if (timeGoalsFired.has(goal.id)) return;
-        // Fire when the user first reaches the goal's threshold.
-        if (goal.seconds <= seconds) {
-          timeGoalsFired.add(goal.id);
-          push('goal_page', { goal_id: goal.id, seconds: goal.seconds });
-        }
-      });
+      push('goal_page', { goal_id: goal.id, seconds: goal.seconds });
     }, seconds * 1000);
   });
 

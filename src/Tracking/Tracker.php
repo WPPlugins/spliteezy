@@ -4,6 +4,7 @@ namespace Spliteezy\Tracking;
 
 use Spliteezy\Api\Client;
 use Spliteezy\Api\Manifest;
+use Spliteezy\Core\Consent;
 use Spliteezy\Core\Options;
 
 defined('ABSPATH') || exit;
@@ -29,9 +30,21 @@ class Tracker
         'data-no-optimize' => '1',
     ];
 
+    /** Set after a failed send; while it lasts, events go straight to the buffer. */
+    private const API_DOWN_TRANSIENT = 'spliteezy_api_down';
+
+    private const API_DOWN_SECONDS = 60;
+
+    /** The API accepts 50 events per call. */
+    private const API_BATCH_SIZE = 50;
+
+    /** The tracker flushes at 20; anything far beyond that is not a real page view. */
+    private const MAX_EVENTS_PER_REQUEST = 200;
+
     public function register(): void
     {
         add_action('wp_enqueue_scripts', [$this, 'enqueue']);
+        add_action('wp_head', [$this, 'print_goal_watcher'], 5);
         add_filter('script_loader_tag', [$this, 'exclude_from_js_optimizers'], 10, 2);
         add_filter('rocket_delay_js_exclusions', [$this, 'rocket_delay_js_exclusions']);
         add_action('wp_ajax_nopriv_spliteezy_event', [$this, 'handle_ajax_event']);
@@ -64,6 +77,7 @@ class Tracker
             'nonce' => wp_create_nonce('spliteezy_event'),
             'context' => $context,
             'goals' => $this->get_goals($context['test_id']),
+            'consent' => Consent::js_config(),
         ];
 
         // Printed manually instead of wp_localize_script so the tag carries
@@ -75,6 +89,139 @@ class Tracker
                 array_merge(['id' => 'spliteezy-config'], self::OPTIMIZER_OPT_OUT_ATTRS)
             );
         }, 4);
+    }
+
+    /**
+     * "Page reached" goals usually point somewhere other than the tested
+     * page — a thank-you page, a pricing page — and the tracker only loads
+     * where a test is running, so those goals could never convert. This
+     * prints a small watcher on every other front-end page while such a
+     * goal is live: if the visitor was served the test (the exposure cookie
+     * says which variant) and this URL matches, it reports the conversion.
+     *
+     * Inline and visitor-neutral on purpose: the full tracker is not loaded
+     * site-wide for it, and the markup is identical for everyone, so it is
+     * safe inside a cached page.
+     */
+    public function print_goal_watcher(): void
+    {
+        if (is_admin() || ! Options::is_configured()) {
+            return;
+        }
+
+        $goals = $this->remote_page_goals();
+
+        if (empty($goals)) {
+            return;
+        }
+
+        $config = wp_json_encode([
+            'ajax_url' => admin_url('admin-ajax.php'),
+            'nonce' => wp_create_nonce('spliteezy_event'),
+            'goals' => $goals,
+            'consent' => Consent::js_config(),
+        ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+
+        wp_print_inline_script_tag(
+            str_replace(['__EEZY_CONSENT_FN__', '__EEZY_CFG__'], [Consent::js_function(), (string) $config], self::goal_watcher_js()),
+            array_merge(['id' => 'spliteezy-goal-watcher'], self::OPTIMIZER_OPT_OUT_ATTRS)
+        );
+    }
+
+    /**
+     * Page-reached goals of every active test, as the watcher needs them.
+     *
+     * @return array<int, array{test_id: string, goal_id: string, url: string}>
+     */
+    private function remote_page_goals(): array
+    {
+        $manifest = Manifest::get();
+        $goals = [];
+
+        foreach (is_array($manifest) ? ($manifest['tests'] ?? []) : [] as $test) {
+            if (($test['status'] ?? '') !== 'active' || empty($test['id'])) {
+                continue;
+            }
+
+            foreach ($test['goals'] ?? [] as $goal) {
+                if (($goal['type'] ?? '') !== 'page_reached' || empty($goal['id']) || empty($goal['url'])) {
+                    continue;
+                }
+
+                $goals[] = [
+                    'test_id' => (string) $test['id'],
+                    'goal_id' => (string) $goal['id'],
+                    'url' => (string) $goal['url'],
+                ];
+            }
+        }
+
+        return $goals;
+    }
+
+    /**
+     * URL matching is the same rule tracker.js applies on the tested page:
+     * the whole address, with * as a wildcard. A test whose own tracker is
+     * running on this page is skipped — it reports its goals itself.
+     */
+    private static function goal_watcher_js(): string
+    {
+        return <<<'JS'
+(function (cfg) {
+  'use strict';
+
+  __EEZY_CONSENT_FN__
+
+  function getCookie(name) {
+    var m = document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]*)'));
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+
+  try {
+    if (!eezyConsent(cfg.consent)) return;
+
+    var visitor = getCookie('spliteezy_vid');
+    if (!visitor || !/^eezy_[a-f0-9]{32}$/.test(visitor)) return;
+
+    var served = {};
+    (getCookie('spliteezy_exp') || '').split('_').forEach(function (entry) {
+      var pair = entry.split('.');
+      if (pair.length === 2) served[pair[0]] = pair[1];
+    });
+
+    var live = window.SpliteezyConfig && window.SpliteezyConfig.context;
+    var events = [];
+
+    cfg.goals.forEach(function (goal) {
+      var variant = served[goal.test_id];
+      if (!variant || (live && live.test_id === goal.test_id)) return;
+
+      var pattern = goal.url.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&').replace(/\\\*/g, '.*');
+      if (!new RegExp('^' + pattern + '$').test(window.location.href)) return;
+
+      events.push({
+        type: 'goal_page',
+        test_id: goal.test_id,
+        variant_id: variant,
+        visitor_id: visitor,
+        // The goal's own pattern, not the address bar: a thank-you URL can
+        // carry an order number and key that have no business leaving the site.
+        url: goal.url,
+        meta: { goal_id: goal.goal_id },
+        occurred_at: Math.floor(Date.now() / 1000)
+      });
+    });
+
+    if (!events.length) return;
+
+    var body = new FormData();
+    body.append('action', 'spliteezy_event');
+    body.append('nonce', cfg.nonce);
+    body.append('events', JSON.stringify(events));
+    fetch(cfg.ajax_url, { method: 'POST', body: body, credentials: 'same-origin', keepalive: true });
+  } catch (e) {}
+})(__EEZY_CFG__);
+JS;
     }
 
     /**
@@ -168,13 +315,54 @@ class Tracker
             return;
         }
 
-        $success = (new Client)->send_events(array_values($clean_events));
+        $clean_events = array_slice(array_values($clean_events), 0, self::MAX_EVENTS_PER_REQUEST);
 
-        if ($success) {
-            wp_send_json_success();
-        } else {
-            wp_send_json_error(['message' => 'API error'], 502);
+        // The API was unreachable moments ago. Each attempt holds a PHP
+        // worker for the length of the timeout, so on a busy site an outage
+        // would otherwise tie up the workers the site needs to serve pages.
+        if (get_transient(self::API_DOWN_TRANSIENT)) {
+            EventBuffer::store($clean_events);
+            wp_send_json_success(['buffered' => true]);
+
+            return;
         }
+
+        $client = new Client;
+
+        // The API takes at most this many per call.
+        foreach (array_chunk($clean_events, self::API_BATCH_SIZE) as $index => $batch) {
+            if ($client->send_events($batch)) {
+                continue;
+            }
+
+            // A refusal the API meant — a rejected key, a malformed batch —
+            // is not queued, since retrying it forever would grow the queue
+            // without ever succeeding. Answered with a 200 so the tracker
+            // does not resend what will only be refused again.
+            if (! $client->last_failure_was_retryable()) {
+                wp_send_json_error(['message' => 'API error']);
+
+                return;
+            }
+
+            // Kept rather than dropped: the visitor is already gone, and this
+            // is the only copy of what they did. Reported as a success,
+            // because it is one — the tracker resends anything it is told
+            // failed, and a resent batch is given new ids here, so it would
+            // be queued and counted a second time.
+            set_transient(self::API_DOWN_TRANSIENT, 1, self::API_DOWN_SECONDS);
+            EventBuffer::store(array_slice($clean_events, $index * self::API_BATCH_SIZE));
+            wp_send_json_success(['buffered' => true]);
+
+            return;
+        }
+
+        // The API is answering again, so anything held back can go now.
+        if (EventBuffer::count() > 0) {
+            EventBuffer::flush();
+        }
+
+        wp_send_json_success();
     }
 
     /**
@@ -276,6 +464,9 @@ class Tracker
                 $meta_raw
             ),
             'occurred_at' => absint($event['occurred_at'] ?? time()),
+            // Assigned here, not by the API, so a resent batch is recognised
+            // as the same events rather than counted twice.
+            'id' => self::uuid4(),
         ];
     }
 
@@ -294,5 +485,25 @@ class Tracker
         }
 
         return [];
+    }
+
+    /**
+     * A v4 UUID without relying on any PHP extension.
+     */
+    private static function uuid4(): string
+    {
+        $bytes = function_exists('random_bytes') ? random_bytes(16) : '';
+
+        if (strlen($bytes) !== 16) {
+            $bytes = '';
+            for ($i = 0; $i < 16; $i++) {
+                $bytes .= chr(wp_rand(0, 255));
+            }
+        }
+
+        $bytes[6] = chr((ord($bytes[6]) & 0x0F) | 0x40);
+        $bytes[8] = chr((ord($bytes[8]) & 0x3F) | 0x80);
+
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($bytes), 4));
     }
 }

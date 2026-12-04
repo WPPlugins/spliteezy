@@ -101,6 +101,20 @@ class CreateTestPage
         $goal_seconds = (int) ($data['goal_seconds'] ?? 30);
         $goal_event_name = sanitize_key($data['goal_event_name'] ?? '');
         $start_mode = sanitize_key($data['start_mode'] ?? 'draft');
+        $end_mode = sanitize_key($data['end_mode'] ?? 'manual');
+
+        if (! in_array($end_mode, ['manual', 'confidence', 'datetime'], true)) {
+            $end_mode = 'manual';
+        }
+
+        $end_value = sanitize_text_field($data['end_value'] ?? '');
+
+        // A finish time that cannot be parsed would end the test immediately —
+        // fall back to running until the account says otherwise.
+        if ($end_mode === 'datetime' && (! $end_value || ! strtotime($end_value))) {
+            $end_mode = 'manual';
+            $end_value = '';
+        }
         $scheduled_at = sanitize_text_field($data['scheduled_at'] ?? '');
         if ($scheduled_at && ! strtotime($scheduled_at)) {
             $scheduled_at = '';
@@ -110,7 +124,7 @@ class CreateTestPage
             wp_send_json_error(__('Missing required fields.', 'spliteezy'));
         }
 
-        $valid_goal_types = ['page_view', 'page_reached', 'click', 'scroll_depth', 'time_on_page', 'element_view', 'video_play', 'external_event', 'form_submission'];
+        $valid_goal_types = ['page_view', 'page_reached', 'click', 'scroll_depth', 'time_on_page', 'element_view', 'video_play', 'external_event', 'form_submission', 'purchase'];
         if (! in_array($goal_type, $valid_goal_types, true)) {
             $goal_type = 'scroll_depth';
         }
@@ -121,6 +135,12 @@ class CreateTestPage
 
         if (! in_array($start_mode, ['now', 'scheduled', 'draft'], true)) {
             $start_mode = 'draft';
+        }
+
+        // One running test per page: with two, the page serves one test's
+        // variant while goals and prices follow the other's assignment.
+        if (Manifest::find_test_for_post($post_id, (string) get_post_type($post_id)) !== null) {
+            wp_send_json_error(__('This page already has a running test. End it before starting another one.', 'spliteezy'));
         }
 
         $clone_id = VariantCloner::clone($post_id);
@@ -146,6 +166,8 @@ class CreateTestPage
             'goal_seconds' => $goal_seconds,
             'goal_event_name' => $goal_event_name ?: null,
             'start_mode' => $start_mode,
+            'end_mode' => $end_mode,
+            'end_value' => $end_value ?: null,
             'scheduled_at' => $scheduled_at ?: null,
         ];
 
@@ -169,7 +191,17 @@ class CreateTestPage
         // ajax_get_test() lazily syncs to the real API status when the dashboard opens.
         update_post_meta($clone_id, '_spliteezy_test_status', 'draft');
 
-        Manifest::flush();
+        // Choosing a post for a test is the opt-in for its type. Left to the
+        // settings screen, a test on a type that is off there (products, by
+        // default) is created fine and then never runs, with nothing to say why.
+        $enabled_types = Options::enabled_post_types();
+
+        if (! in_array($post_type, $enabled_types, true)) {
+            $enabled_types[] = $post_type;
+            Options::update(['enabled_post_types' => $enabled_types]);
+        }
+
+        Manifest::refresh();
 
         wp_send_json_success([
             'test_id' => $test_id,

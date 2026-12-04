@@ -3,6 +3,7 @@
 namespace Spliteezy\Core;
 
 use Spliteezy\Api\Manifest;
+use Spliteezy\PostTypes\VariantPostType;
 
 defined('ABSPATH') || exit;
 
@@ -73,6 +74,10 @@ class Assignor
             return;
         }
 
+        // Printed for every request, before any per-visitor decision, so a
+        // copy served by a cache can be told from the current page.
+        DeliveryCheck::mark($test);
+
         // Cache-safe delivery: embed variants, assign in the browser.
         if (CacheCompat::mode() === CacheCompat::MODE_CLIENT) {
             (new ClientRenderer($test, $post))->register();
@@ -99,6 +104,11 @@ class Assignor
             return;
         }
 
+        // No consent: the original page, no visitor cookie, no tracker.
+        if (! Consent::allowed()) {
+            return;
+        }
+
         $this->active_test = $test;
         $this->assigned_index = Visitor::assign_variant((string) $test['id'], $weights);
 
@@ -116,7 +126,7 @@ class Assignor
         // Unusable variant post (deleted, unpublished): serve and track the
         // control — an untracked fallback would silently starve the variant
         // arm of all its traffic.
-        if (! ($variant_post instanceof \WP_Post) || $variant_post->post_status !== 'publish') {
+        if (! ($variant_post instanceof \WP_Post) || ! in_array($variant_post->post_status, VariantPostType::SERVEABLE_STATUSES, true)) {
             $this->inject_context($test, 0, $post->ID);
 
             return;
@@ -141,6 +151,7 @@ class Assignor
         $param_index = VaryRenderer::bucket_from_param(count($variants));
 
         if ($param_index !== null) {
+            CacheCompat::protect_param_render();
             VaryRenderer::register_url_cleanup();
             $this->render_vary_index($test, $post, $variants, $param_index);
 
@@ -178,7 +189,7 @@ class Assignor
         $variant_pid = $variants[$index]['post_id'] ?? null;
         $variant_post = $variant_pid ? get_post((int) $variant_pid) : null;
 
-        if (! ($variant_post instanceof \WP_Post) || $variant_post->post_status !== 'publish') {
+        if (! ($variant_post instanceof \WP_Post) || ! in_array($variant_post->post_status, VariantPostType::SERVEABLE_STATUSES, true)) {
             $this->inject_vary_context($test, 0, $post->ID);
 
             return;
@@ -237,16 +248,23 @@ class Assignor
         // variant has its own value (covers SEO plugins, ACF, etc.).
         // Keyless reads (get_post_meta with no key — WooCommerce product
         // data, ACF get_fields) receive the merged set with variant values
-        // winning. Elementor's element cache holds the original's rendered
-        // HTML, so it must always miss while the swap is active.
+        // winning. Builder caches generated for the original are answered
+        // by BuilderCompat so they never describe the wrong arm.
         $meta_filter = null;
         $meta_filter = static function ($value, $post_id, $meta_key, $single) use (&$meta_filter, $original_id, $variant_id) {
             if ($post_id !== $original_id || strpos($meta_key, '_edit_') === 0) {
                 return $value;
             }
 
-            if ($meta_key === '_elementor_element_cache') {
-                return false;
+            // Stock and sales figures are the store's, not the test's.
+            if (WooCommerceCompat::is_live_state_meta((string) $meta_key)) {
+                return $value;
+            }
+
+            $builder_value = BuilderCompat::swapped_meta($variant_id, (string) $meta_key);
+
+            if ($builder_value !== null) {
+                return $builder_value;
             }
 
             if ($meta_key === '') {
@@ -254,14 +272,29 @@ class Assignor
                 $original_meta = get_post_meta($original_id);
                 add_filter('get_post_metadata', $meta_filter, 10, 4);
 
-                return array_merge(
-                    is_array($original_meta) ? $original_meta : [],
-                    get_post_meta($variant_id)
-                );
+                $original_meta = is_array($original_meta) ? $original_meta : [];
+                $merged = array_merge($original_meta, get_post_meta($variant_id));
+
+                foreach ($merged as $key => $unused) {
+                    if (! WooCommerceCompat::is_live_state_meta((string) $key)) {
+                        continue;
+                    }
+
+                    if (array_key_exists($key, $original_meta)) {
+                        $merged[$key] = $original_meta[$key];
+                    } else {
+                        unset($merged[$key]);
+                    }
+                }
+
+                return $merged;
             }
 
+            // Always the list form: core unwraps a filtered value itself
+            // when $single is set, so returning an already-single array
+            // value (page-builder layouts, ACF repeaters) would lose it.
             if (metadata_exists('post', $variant_id, $meta_key)) {
-                return get_post_meta($variant_id, $meta_key, $single);
+                return get_post_meta($variant_id, $meta_key, false);
             }
 
             return $value;
@@ -269,17 +302,7 @@ class Assignor
 
         add_filter('get_post_metadata', $meta_filter, 10, 4);
 
-        // Never let the variant's render be cached under the original.
-        $cache_write_guard = static function ($check, $object_id, $meta_key) use ($original_id) {
-            if ($object_id === $original_id && $meta_key === '_elementor_element_cache') {
-                return false;
-            }
-
-            return $check;
-        };
-
-        add_filter('update_post_metadata', $cache_write_guard, 10, 3);
-        add_filter('add_post_metadata', $cache_write_guard, 10, 3);
+        BuilderCompat::during_swap($original_id, $variant_id);
     }
 
     /**
